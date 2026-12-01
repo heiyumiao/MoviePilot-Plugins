@@ -1,0 +1,16 @@
+{
+  "MediaDeleteCascade": {
+    "name": "媒体删除联动清理",
+    "description": "核对 Jellyfin 删片日志，按集清理下载源和整理记录，最后一集删除后清理整包下载任务。",
+    "labels": "媒体库,硬链接,同步删除,Jellyfin",
+    "version": "0.2.0",
+    "icon": "Ombi_A.png",
+    "author": "heiyu",
+    "level": 1,
+    "release": true,
+    "system_version": ">=3.2.17",
+    "history": {
+      "v0.2.0": "增加 Jellyfin 主动删片模式，支持整季包按集清理、重复通知去重、下载器离线重试和同片多版本保护。"
+    }
+  }
+}

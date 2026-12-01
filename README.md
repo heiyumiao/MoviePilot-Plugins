@@ -37,6 +37,8 @@ plugins.v2/mediaresiduecleaner
 plugins.v2/mediadeletecascade
 ```
 
+MoviePilot V3 的 0.2.0 版还支持在 Jellyfin 删除单集后保留整季下载任务，删完最后一集再撤种。配置步骤和适用范围见 [V3 删片联动说明](./plugins.v3/mediadeletecascade/README.md)。
+
 ## 使用方式
 
 在 MoviePilot 的插件市场中添加第三方插件源：
@@ -50,6 +52,7 @@ https://github.com/heiyumiao/MoviePilot-Plugins
 ## 仓库内容
 
 - `package.v2.json`：MoviePilot V2 插件市场索引。
+- `package.v3.json` 和 `plugins.v3/` 包含 MoviePilot V3 的市场索引和插件源码。
 - `plugins.v2/`：插件源码。
 - `icons/`：插件图标。
 - `docs/`：保留的官方开发文档，方便后续维护插件。
