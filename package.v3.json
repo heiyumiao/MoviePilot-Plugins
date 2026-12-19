@@ -12,5 +12,19 @@
     "history": {
       "v0.2.0": "增加 Jellyfin 主动删片模式，支持整季包按集清理、重复通知去重、下载器离线重试和同片多版本保护。"
     }
+  },
+  "ShortDramaImport": {
+    "name": "短剧自动补录",
+    "description": "TMDB 优先，豆瓣补识别并核对分季及整剧 NFO，定时检查 qBittorrent 已完成的短剧并以硬链接补录。",
+    "labels": "媒体整理,短剧,豆瓣,硬链接",
+    "version": "1.1.0",
+    "icon": "Moviepilot_A.png",
+    "author": "heiyu",
+    "level": 1,
+    "release": true,
+    "system_version": ">=3.3.7",
+    "history": {
+      "v1.1.0": "合并豆瓣补识别、短剧分目录、跨年合季和整剧 NFO，保留原补录记录，按宿主目录执行硬链接补录。"
+    }
   }
 }

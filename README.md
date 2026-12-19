@@ -39,6 +39,12 @@ plugins.v2/mediadeletecascade
 
 MoviePilot V3 的 0.2.0 版还支持在 Jellyfin 删除单集后保留整季下载任务，删完最后一集再撤种。配置步骤和适用范围见 [V3 删片联动说明](./plugins.v3/mediadeletecascade/README.md)。
 
+### ShortDramaImport / 短剧自动补录
+
+MoviePilot V3 插件。TMDB 优先，未识别时可用豆瓣补充并统一分季目录和整剧 NFO。定时核对 qBittorrent 已完成的短剧，跳过已有硬链接和整理记录，按集补录。
+
+插件目录为 `plugins.v3/shortdramaimport`。配置和旧版迁移步骤见 [短剧自动补录说明](./plugins.v3/shortdramaimport/README.md)。
+
 ## 使用方式
 
 在 MoviePilot 的插件市场中添加第三方插件源：
