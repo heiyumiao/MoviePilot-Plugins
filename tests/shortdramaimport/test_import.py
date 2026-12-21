@@ -1,5 +1,7 @@
 """Run with python -m unittest discover -s tests/shortdramaimport."""
 import ast
+import sys
+import types
 import importlib.util
 import json
 from pathlib import Path
@@ -11,7 +13,10 @@ from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[2]
 PLUGIN = ROOT / "plugins.v3" / "shortdramaimport"
-spec = importlib.util.spec_from_file_location("collector", PLUGIN / "collector.py")
+package = types.ModuleType("shortdramaimport")
+package.__path__ = [str(PLUGIN)]
+sys.modules[package.__name__] = package
+spec = importlib.util.spec_from_file_location("shortdramaimport.collector", PLUGIN / "collector.py")
 c = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(c)
 
@@ -46,6 +51,7 @@ class Tests(unittest.TestCase):
         self.plugin = load_module("__init__.py", _PluginBase=object, Recognition=self.module.Recognition,
                                   remove_plugin_once_job=Mock()).ShortDramaImport()
         self.plugin.systemconfig = Mock()
+        self.plugin.get_data_path = Mock(return_value=self.root)
         self.plugin.get_config = Mock(return_value={})
 
     def test_release(self):
@@ -145,3 +151,88 @@ class Tests(unittest.TestCase):
         self.assertEqual(result["tracked"], 1)
         self.assertFalse(result["issues"])
         self.c.manual.assert_not_called()
+
+
+rec = load_module("recognition.py", MetaInfo=Mock(return_value=SimpleNamespace(begin_season=4)))
+
+
+class TestAudit(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.src = Path(temp.name).resolve()
+        self.folder = self.src / "片名"
+        self.folder.mkdir()
+        self.cache = {}
+        self.rows = []
+        for i, data in enumerate((b"abc", b"def", b"abc"), 1):
+            p = self.folder / f"片名.S04E{i:03}.mp4"
+            p.write_bytes(data)
+            self.rows.append(dict(name=str(p.relative_to(self.src)), progress=1, priority=1, size=3))
+
+    def read(self, title=""):
+        return c.pending_files(lambda *a, **kw: self.rows, [{"hash": "1", "name": title}]*2,
+                             self.folder, self.src, self.cache, lambda: False)
+
+    def test_hash(self):
+        files, issues = self.read()
+        self.assertEqual(len(files), 3)
+        self.assertIn("S04E001 = S04E003", issues[0])
+        with patch.object(Path, "open", side_effect=AssertionError("digest cache missed")):
+            self.assertEqual(self.read()[1], issues)
+        (self.src / self.rows[2]["name"]).write_bytes(b"ghi")
+        self.assertFalse(self.read()[1])
+
+    def test_missing_and_duplicate(self):
+        (self.src / self.rows[1]["name"]).unlink()
+        text = str(self.read()[1])
+        self.assertIn("磁盘缺集 E002", text)
+        self.assertIn("重复视频", text)
+
+    def test_gap_and_end(self):
+        self.rows.pop(1)
+        self.assertIn("E002、E004–E006", str(self.read("全6集")[1]))
+
+    def test_deselected(self):
+        self.rows[1]["priority"] = 0
+        self.assertNotIn("缺集", str(self.read()[1]))
+
+    def test_partial(self):
+        self.rows[1]["progress"] = .9
+        self.assertIn("未下载完整", str(self.read()[1]))
+
+    def test_unsafe(self):
+        self.rows[0]["name"] = "../x.mp4"
+        with self.assertRaises(ValueError):
+            self.read()
+
+
+class Fake:
+    def tv_detail(self, did):
+        return dict(id=did, year="2026", title="原剧名 第四季", aka=["另一片名"], episodes_count=119)
+
+
+class TestRecognition(unittest.TestCase):
+    def test_alias(self):
+        api = Fake()
+        rows = [{"target": api.tv_detail("12345")}]
+        self.assertTrue(rec.alias_detail(api, rows, "另一片名", "2026", 4))
+        for params in [("另一片名", "2025", 4), ("另一片名", "2026", 3), ("另一片", "2026", 4)]:
+            self.assertIsNone(rec.alias_detail(api, rows, *params))
+        self.assertIsNone(rec.alias_detail(api, rows + [{"target": api.tv_detail("444")}],
+                                           "另一片名", "2026", 4))
+
+    def test_manual(self):
+        rule = dict(alias="新别名", year=2026, season=4, title="原剧名 第四季",
+                    episodes=119, douban_id="12345")
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "aliases.json"
+            path.write_text(json.dumps([rule]), encoding="utf-8")
+            self.assertEqual(rec.pinned_alias(path, "新别名", "2026", 4), rule)
+            self.assertIsNone(rec.pinned_alias(path, "新别名", "2026", 5))
+            path.write_text(json.dumps([rule, rule]), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                rec.pinned_alias(path, "新别名", "2026", 4)
+        self.assertTrue(rec.alias_detail(Fake(), [], "新别名", "2026", 4, rule))
+        rule["episodes"] = 100
+        self.assertIsNone(rec.alias_detail(Fake(), [], "新别名", "2026", 4, rule))

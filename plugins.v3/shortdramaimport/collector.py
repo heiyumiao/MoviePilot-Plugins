@@ -14,6 +14,7 @@ from pathlib import Path
 from xml.etree import ElementTree as ET
 
 import requests
+from .audit import audit
 
 def require(cond, msg):
     """不满足安全条件时保留原文件，交由人工复核。"""
@@ -161,16 +162,14 @@ def fingerprint(f):
     return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns]
 
 
-def pending_files(get, group, folder, src_root):
+def pending_files(get, group, folder, src_root, cache, stopped, descriptions=()):
     """按实际文件名合并同一目录的辅种。"""
     safe(folder, src_root)
     require(folder.parent == src_root, "unexpected torrent root")
-    files = {}
+    manifest = defaultdict(list)
     for task in group:
         rows = get("files", hash=task["hash"])
         for row in rows:
-            if row["priority"] == 0:
-                continue
             f = safe(src_root / row["name"], src_root)
             if f.suffix.lower() not in (
                 ".mp4",
@@ -182,15 +181,10 @@ def pending_files(get, group, folder, src_root):
                 ".webm",
             ):
                 continue
-            require(
-                (f == folder or folder in f.parents)
-                and f.is_file()
-                and row["progress"] == 1
-                and f.stat().st_size == row["size"] > 0,
-                "incomplete torrent",
-            )
-            files[f] = fingerprint(f)
-    return files
+            require(f == folder or folder in f.parents, "种子文件路径与下载目录不一致")
+            manifest[f].append(row)
+    hints = [t.get("name", "") for t in group] + list(descriptions)
+    return audit(manifest, ep, fingerprint, cache, stopped, hints)
 
 
 def transfer_item(p):
@@ -290,7 +284,7 @@ class Collector:
                 "tracked": len(self.done["files"]),
                 "submitted": len(self.done["submitted"]),
                 "info": self.info[-10:],
-                "issues": self.issues[-10:],
+                "issues": self.issues,
             }
 
     def refresh(self):
@@ -437,9 +431,17 @@ class Collector:
         return dests
 
     def collect(self):
-        """汇总已完成的下载并排除未变化的任务组。"""
+        """已处理目录也要核对磁盘，缺集与重复仅阻止补录，不动原文件。"""
         groups = defaultdict(list)
         jobs = []
+        cache_file = self.state / "video-digests.json"
+        try:
+            cache = json.loads(cache_file.read_text(encoding="utf-8"))
+            if not isinstance(cache, dict):
+                cache = {}
+        except (FileNotFoundError, ValueError):
+            cache = {}
+        previous = dict(cache)
         with self.qb_api() as get:
             for i in get("info"):
                 if Path(i["save_path"]) == self.src and i.get("content_path"):
@@ -455,16 +457,27 @@ class Collector:
                     continue
                 ids = sorted(i["hash"] for i in ready)
                 key = namekey(p)
-                if self.done["roots"].get(key) == ids:
-                    continue
                 try:
-                    files = pending_files(get, ready, p, self.src)
-                    if files:
+                    descriptions = [row[0] for h in ids for row in self.c.execute(
+                        "SELECT torrent_description FROM downloadhistory WHERE download_hash=? "
+                        "AND torrent_description IS NOT NULL", (h,))]
+                    files, issues = pending_files(get, ready, p, self.src, cache, self.stopped, descriptions)
+                    if issues:
+                        for issue in issues:
+                            self.issues.append(f"{p.name.split('.')[0][:60]} · {issue}，暂停补录")
+                    elif files and self.done["roots"].get(key) != ids:
                         jobs.append((p, files, ids))
+                except InterruptedError:
+                    break
                 except Exception as exc:
+                    reason = str(exc)[:100] if type(exc) is ValueError else type(exc).__name__
                     self.issues.append(
-                        f"{p.name[:50]} 核对种子失败 {type(exc).__name__}"
+                        f"{p.name[:50]} 核对种子失败 {reason}"
                     )
+        if cache != previous:
+            tmp = cache_file.with_suffix(".tmp")
+            tmp.write_text(json.dumps(cache, separators=(",", ":")), encoding="utf-8")
+            tmp.replace(cache_file)
         return len(groups), jobs
 
     def scan(self):

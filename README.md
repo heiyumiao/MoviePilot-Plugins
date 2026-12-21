@@ -41,7 +41,7 @@ MoviePilot V3 的 0.2.0 版还支持在 Jellyfin 删除单集后保留整季下�
 
 ### ShortDramaImport / 短剧自动补录
 
-MoviePilot V3 插件。TMDB 优先，未识别时可用豆瓣补充并统一分季目录和整剧 NFO。定时核对 qBittorrent 已完成的短剧，跳过已有硬链接和整理记录，按集补录。
+MoviePilot V3 插件。TMDB 未命中时，可按豆瓣正名、又名或自定义别名补识别，统一分季目录和整剧 NFO。定时核对 qBittorrent 已完成的短剧，列出缺集和内容完全相同的视频，暂停异常包的自动补录。
 
 插件目录为 `plugins.v3/shortdramaimport`。配置和旧版迁移步骤见 [短剧自动补录说明](./plugins.v3/shortdramaimport/README.md)。
 

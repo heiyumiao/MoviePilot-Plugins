@@ -19,10 +19,10 @@ class ShortDramaImport(_PluginBase):
 
     plugin_name = "短剧自动补录"
     plugin_desc = (
-        "TMDB 优先，豆瓣补识别并核对分季及整剧 NFO，定时检查 qBittorrent 已完成的短剧并以硬链接补录。"
+        "TMDB 优先，豆瓣按正名和别名补识别。检查已完成短剧的缺集与重复视频，异常包暂停补录，正常包以硬链接补录。"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.1.0"
+    plugin_version = "1.2.0"
     plugin_label = "媒体整理"
     plugin_author = "heiyu"
     author_url = "https://github.com/heiyumiao/MoviePilot-Plugins"
@@ -48,7 +48,7 @@ class ShortDramaImport(_PluginBase):
             self._cfg["allow_local"] = True
         self._enabled = self._cfg.get("enabled") is True
         if self._enabled and self._cfg["douban"]:
-            self._resolver = Recognition(self._cfg, self.systemconfig)
+            self._resolver = Recognition(self._cfg, self.systemconfig, self.get_data_path() / "aliases.json")
         try:
             self._minutes = max(1, min(1440, int(self._cfg.get("interval") or 5)))
         except (ValueError, TypeError):
@@ -126,12 +126,18 @@ class ShortDramaImport(_PluginBase):
                 report.get("submitted", 0),
             )
         )
+        previous = self.get_data("last") or {}
+        if report.get("issues"):
+            report["summary"] += f" 本次有 {len(report['issues'])} 项需要复核。"
         self.save_data("last", report)
         logger.info("短剧自动补录 " + report["summary"])
         for item in report.get("info", []):
             logger.info(item)
         for item in report.get("issues", []):
-            logger.warning(item)
+            if item not in (previous.get("issues") or []):
+                logger.warning(item)
+        if previous.get("issues") and not report.get("issues"):
+            logger.info("本次核对未发现待复核项目")
 
     def stop_service(self):
         """插件停用或重载时取消未触发的检查，通知运行中的任务停止。"""

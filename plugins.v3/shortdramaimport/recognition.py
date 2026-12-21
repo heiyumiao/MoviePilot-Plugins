@@ -63,6 +63,74 @@ def candidate(item, name, year, season):
     return season in (None, 1)
 
 
+def compatible_season(item, year, season):
+    """An alias may change the name, never the release year or season."""
+    if not item or not item.get("title") or str(item.get("year")) != year:
+        return False
+    _, n, style = split_series(item["title"])
+    return (n if style else 1) == season
+
+
+def alias_detail(api, rows, name, year, season, pinned=None):
+    """Match only an exact AKA from a verified detail, or an explicitly pinned ID."""
+    if not season:
+        return None
+    if pinned:
+        ids = {str(pinned["douban_id"])}
+    else:
+        ids = {str(t["id"]) for row in rows if (t := row.get("target"))
+               and str(t.get("id")).isdigit() and compatible_season(t, year, season)}
+    # Never choose from an arbitrary subset. Bound slow detail calls per cache miss.
+    if not 1 <= len(ids) <= 4:
+        return None
+    hits = []
+    for did in sorted(ids):
+        detail = api.tv_detail(did)
+        if (not detail or detail.get("banned") or str(detail.get("id")) != did
+                or not compatible_season(detail, year, season)):
+            return None
+        total = int(detail.get("episodes_count") or 0)
+        if total < 1:
+            continue
+        if did in VERIFIED and (VERIFIED[did][3:] != (season, year, total)):
+            continue
+        if pinned:
+            if total == pinned["episodes"] and key(detail["title"]) == key(pinned["title"]):
+                hits.append(detail)
+            continue
+        aliases = detail.get("aka") or []
+        if not isinstance(aliases, (list, tuple)):
+            continue
+        for alias in aliases:
+            if not isinstance(alias, str):
+                continue
+            base, number, style = split_series(re.sub(r"\([港台豆友译名]+\)$", "", alias))
+            if style and number != season:
+                continue
+            if key(base) == key(name) or key(alias) == key(name):
+                hits.append(detail)
+                break
+    return hits[0] if len(hits) == 1 else None
+
+
+def pinned_alias(path, name, year, season):
+    if not path or not season or not path.is_file():
+        return None
+    if path.is_symlink() or path.stat().st_size > 131072:
+        raise ValueError("别名配置文件无效")
+    items = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(items, list):
+        raise ValueError("别名配置必须是列表")
+    hits = [r for r in items if key(r["alias"]) == key(name)
+            and str(r["year"]) == year and r["season"] == season]
+    if not hits:
+        return None
+    if (len(hits) != 1 or not str(hits[0]["douban_id"]).isdigit()
+            or type(hits[0]["episodes"]) is not int or not hits[0]["title"]):
+        raise ValueError("别名配置冲突或字段缺失")
+    return hits[0]
+
+
 # Each entry names an independently checked season. A missing season is not
 # inferred from a numeric sequel, a partial name or the order of search hits.
 VERIFIED = {
@@ -139,8 +207,9 @@ def series_identity(did, title, year, season, tmdb="", count=0, episode=0):
 class Recognition:
     """单个插件实例的媒体识别和分季缓存。"""
 
-    def __init__(self, config, systemconfig):
+    def __init__(self, config, systemconfig, aliases=None):
         self.systemconfig = systemconfig
+        self.aliases = aliases
         self._cfg = config
         self._enabled = True
         self._cache = OrderedDict()
@@ -166,6 +235,7 @@ class Recognition:
             self._next = time.monotonic() + 1.5
             api = DoubanApi()
             query = api.tv_search if season else api.movie_search
+            pinned = pinned_alias(self.aliases, name, year, season)
             response = query(name, count=50)
             if not response or response.get("banned") or "items" not in response:
                 return None
@@ -194,6 +264,8 @@ class Recognition:
                 detail = (api.tv_detail if season else api.movie_detail)(item_id)
                 if candidate(detail, name, year, season) and str(detail.get("id")) == item_id:
                     info = detail
+            elif not ids and season:
+                info = alias_detail(api, rows, name, year, season, pinned)
             self._cache[cache_key] = (now + (3600 if info else 300), info)
             if len(self._cache) > 256:
                 self._cache.popitem(last=False)
@@ -222,6 +294,8 @@ class Recognition:
                 return None
             if episode and episode not in episodes:
                 return None
+            if not candidate({"title": m.title, "year": m.year}, name, year, season):
+                logger.debug(f"短剧别名核验 {name} → {m.title} ({year}) S{season:02d} ID {m.media_id}")
         return m
 
     def recognize(self, event):
