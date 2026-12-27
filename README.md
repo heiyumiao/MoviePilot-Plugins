@@ -29,15 +29,13 @@ plugins.v2/mediaresiduecleaner
 
 ### MediaDeleteCascade / 媒体删除联动清理
 
-基于 `RemoveLink / 清理媒体文件` 的个人定制版，使用独立插件 ID。用于监控 Jellyfin/媒体库删除文件后，按硬链接关系同步清理源文件，并在详情页保留清晰的同步删除历史。
+**MoviePilot V3 · 0.6.1** 需要 MoviePilot 3.3.7 或更高版本。详见 [安装、升级与使用说明](./plugins.v3/mediadeletecascade/README.md)。
 
-插件目录：
+- Jellyfin 删除媒体后，核对原种、IYUU 辅种和其他媒体库引用。删除单集时保留整季包的其余内容。
+- 普通订阅优先选择单部不超过 20 GiB、单季不超过 50 GiB 的 4K。缺少合适版本时依次尝试 1080p、720p、最小的超限 4K。
+- 新完结剧集可预览整季换版、保留旧版或验收后自动清理。换版默认关闭，电影只参与订阅筛选。
 
-```text
-plugins.v2/mediadeletecascade
-```
-
-MoviePilot V3 的 0.2.0 版还支持在 Jellyfin 删除单集后保留整季下载任务，删完最后一集再撤种。配置步骤和适用范围见 [V3 删片联动说明](./plugins.v3/mediadeletecascade/README.md)。
+V3 源码在 [plugins.v3/mediadeletecascade](./plugins.v3/mediadeletecascade/)。[V2 旧版](./plugins.v2/mediadeletecascade/) 继续独立维护。
 
 ### ShortDramaImport / 短剧自动补录
 

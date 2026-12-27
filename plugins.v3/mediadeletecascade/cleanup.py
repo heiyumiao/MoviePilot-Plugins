@@ -258,12 +258,13 @@ def _mapping(qb, row, source):
     matches = []
     for torrent in _candidate_torrents(qb, [source]):
         key = str(torrent.get("hash", "")).lower()
-        # Inspect all tasks, even with a stored hash: another task sharing the
-        # same physical source must block destructive cleanup.
+        # Inspect all tasks even when the primary hash is known.
         files = _file_paths(torrent, qb.files(key))
         targets = [f for f in files if f["path"] == source]
         for target in targets:
             matches.append((torrent, files, target))
+    if len(matches) > 1:
+        return matches
     if len(matches) != 1:
         raise ReviewRequired("source does not map uniquely to one qB task and file")
     torrent, files, target = matches[0]
@@ -538,7 +539,319 @@ def _apply_qb(qb, plan, state, journal):
     return state
 
 
-def _run(db_path, dest, library, sources, qb, journal, *, expected_fingerprint=_UNSET):
+def _iyuu(torrent):
+    """只信任明确的 IYUU 辅种标签。"""
+    tags = {t.strip().casefold() for t in str(torrent.get("tags", "")).split(",")}
+    return bool(tags & {"iyuu自动辅种", "iyuu辅种", "iyuu"})
+
+
+def _member(torrent, files):
+    """记录每个下载任务的独立代次和文件编号。"""
+    key = str(torrent["hash"]).lower()
+    if not key or not all(c in "0123456789abcdef" for c in key):
+        raise ReviewRequired("invalid torrent identifier")
+    if not files or len({f["index"] for f in files}) != len(files):
+        raise ReviewRequired("ambiguous torrent indices")
+    if any(not isinstance(f.get("size"), int) or f["size"] < 0 for f in files):
+        raise ReviewRequired("missing manifest size")
+    return dict(hash=key, iyuu=_iyuu(torrent),
+                generation=[torrent.get(k) for k in ("added_on", "name", "total_size", "save_path")],
+                files=sorted([[f["path"], f["size"], f["index"]] for f in files]))
+
+
+def _cross_plan(conn, plan, matches, batch, journal):
+    """核对唯一原种、所有镜像的文件清单和本次删除事件覆盖的源文件。"""
+    owner = plan.get("owner") or {}
+    primary = str(plan["transfer"].get("download_hash") or owner.get("download_hash") or "").lower()
+    base = [m for m in matches if str(m[0]["hash"]).lower() == primary]
+    if len(base) != 1 or _iyuu(base[0][0]):
+        raise ReviewRequired("one primary task must be established by MoviePilot")
+    keys = {}
+    signature = None
+    for torrent, files, target in matches:
+        member = _member(torrent, files)
+        key = member["hash"]
+        if key in keys or (key != primary and not member["iyuu"]):
+            raise ReviewRequired("another task is not a verified IYUU mirror")
+        if not torrent.get("added_on") or not torrent.get("name"):
+            raise ReviewRequired("torrent generation is unknown")
+        current = [entry[:2] for entry in member["files"]]
+        if signature is not None and current != signature:
+            raise ReviewRequired("IYUU torrent manifests differ")
+        signature = current
+        keys[key] = member
+    identity = dict(plan["identity"], download_hash=primary)
+    downloads = _task_records(conn, identity, primary)
+    master = _primary_history(conn, identity, primary)
+    targets = {plan["source"]: (plan["transfer"], plan["fingerprint"])}
+    videos = {path for path, size in signature if Path(path).suffix.lower() in VIDEO}
+    if batch:
+        for row in batch["targets"]:
+            if row == plan["transfer"] or _normal(row.get("src")) not in videos:
+                continue
+            if (str(row.get("download_hash") or "").lower() != primary or
+                    row.get("downloader") not in identity["downloaders"]):
+                raise ReviewRequired("inconsistent transfer identity in deletion event")
+            path = _source(row, plan["source_roots"])
+            fp = _expected_fingerprint(batch["generations"].get(str(row["id"])))
+            if path in targets or not _inside(_canonical(row["dest"]), plan["library_root"]):
+                raise ReviewRequired("duplicate or out-of-root batch target")
+            targets[path] = (row, fp)
+    # 全集删除使用同一份计划。只删除部分时逐集处理，共用任务仍可保留其他集。
+    previous = {p for p in videos if p not in targets and
+                not os.path.lexists(p) and any(_normal(r.get("fullpath")) == p and
+                r.get("state") == 0 for r in downloads)}
+    partial = bool(videos - set(targets) - previous)
+    if partial:
+        targets = {plan["source"]: (plan["transfer"], plan["fingerprint"])}
+    for torrent, files, _ in matches:
+        paused = set()
+        if previous and _stopped(torrent):
+            for saved, in journal.execute("SELECT plan FROM cleanup_jobs WHERE state='complete'"):
+                past = json.loads(saved)
+                group = past.get("cross", {})
+                key = str(torrent["hash"]).lower()
+                if key in group.get("paused", []) and group["members"].get(key) == keys[key]:
+                    paused.add(past["source"])
+            paused.update(_stopped_tombstones(journal, torrent, identity))
+        for f in files:
+            if f["path"] in previous and not _retired(f, downloads, paused):
+                raise ReviewRequired("retired episode is still selected in a mirror")
+            if f["path"] in targets and (f.get("progress") != 1 or
+                    f["size"] != targets[f["path"]][1][2]):
+                raise ReviewRequired("incomplete or changed mirror file")
+    residuals = {}
+    if not partial:
+        for path, size in signature:
+            if path in videos:
+                continue
+            if Path(path).suffix.lower() not in SIDECAR or not any(
+                    _inside(path, root) for root in plan["source_roots"]):
+                raise ReviewRequired("unverified IYUU sidecar")
+            fp = _fingerprint(path)
+            if fp and fp[2] != size:
+                raise ReviewRequired("sidecar size mismatch")
+            residuals[path] = fp
+    if owner is None and partial:
+        plan["hash"] = primary
+        plan["tombstone"] = _tombstone_template(conn, plan, base[0][0], base[0][2])
+        plan.pop("hash")
+    return dict(members=keys, primary=primary, master=master, downloads=downloads,
+                targets=targets, previous=sorted(previous), partial=partial,
+                residuals=residuals, paused=[], removed=[], intent=[])
+
+
+def _cross_owns(conn, plan, missing=False):
+    """同时核验整包记录、同源硬链接、文件指纹和库内其他引用。"""
+    group = plan["cross"]
+    targets = group["targets"]
+    primary = group["primary"]
+    names = plan["identity"]["downloaders"]
+    expected = {r["id"]: r for r, fp in targets.values()}
+    dests = {r["dest"] for r in expected.values()}
+    if len(dests) != len(targets):
+        raise ReviewRequired("duplicate library path")
+    for dest in dests:
+        _absent(dest)
+    if _primary_history(conn, plan["identity"], primary) != group["master"]:
+        raise ReviewRequired("primary download history changed")
+    if group["downloads"] != _task_records(conn, plan["identity"], primary):
+        raise ReviewRequired("primary download files changed")
+    manifest = {p for p, _, _ in group["members"][primary]["files"]}
+    if any(_normal(r.get("fullpath")) not in manifest for r in group["downloads"]):
+        raise ReviewRequired("unaccounted download file")
+    for p in group["previous"]:
+        if os.path.lexists(p):
+            raise ReviewRequired("retired episode reappeared")
+    protected = {path: fp for path, (row, fp) in targets.items()}
+    protected.update(group["residuals"])
+    for path, fp in protected.items():
+        current = _fingerprint(_canonical(path))
+        if not ((missing and current is None) or current == fp):
+            raise ReviewRequired("shared or changed source during IYUU cleanup")
+    found = set()
+    for row in _rows(conn, "transferhistory"):
+        if row["id"] in expected:
+            if row != expected[row["id"]]:
+                raise ReviewRequired("transfer changed")
+            found.add(row["id"])
+            continue
+        if (_normal(row.get("src")) in protected or _normal(row.get("dest")) in dests or
+                _normal(row.get("dest")) in protected or
+                (not group["partial"] and (str(row.get("download_hash")).lower() in group["members"]
+                 or _normal(row.get("src")) in manifest))):
+            raise ReviewRequired("another transfer references this download")
+    if found != set(expected):
+        raise ReviewRequired("missing transfer record")
+    for table in ("downloadfiles", "downloadhistory"):
+        for r in _rows(conn, table):
+            key = str(r.get("download_hash") or "").lower()
+            path = _normal(r.get("fullpath"))
+            if key in group["members"] and (key != primary or r.get("downloader") not in names):
+                raise ReviewRequired("another MoviePilot owner claims a mirror")
+            if path in protected and (key != primary or r.get("downloader") not in names):
+                raise ReviewRequired("ambiguous source owner")
+    for path in targets:
+        claims = [r for r in group["downloads"] if _normal(r.get("fullpath")) == path]
+        if len(claims) > 1:
+            raise ReviewRequired("duplicate file owner")
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='mediaserveritem'").fetchone():
+        for item in conn.execute("SELECT path FROM mediaserveritem WHERE path IS NOT NULL"):
+            indexed = _normal(item[0])
+            if indexed and any(indexed == p or _inside(p, indexed) for p in protected):
+                raise ReviewRequired("another media library indexes the source")
+
+
+def _cross_check(qb, plan, final=False):
+    """每次写入前后核对下载任务代次、新增任务和文件选择状态。"""
+    group = plan["cross"]
+    paths = set(group["targets"]) | set(group["residuals"])
+    seen = {}
+    for torrent in qb.torrents():
+        key = str(torrent.get("hash", "")).lower()
+        save = _normal(torrent.get("save_path"))
+        if key not in group["members"] and not (
+                save and any(_inside(p, save) for p in paths)):
+            continue
+        files = _file_paths(torrent, qb.files(key))
+        if key not in group["members"]:
+            if any(f["path"] in paths for f in files):
+                raise ReviewRequired("unexpected download task now shares a file")
+            continue
+        if key in seen or key in group["removed"] or _member(torrent, files) != group["members"][key]:
+            raise ReviewRequired("task reappeared or changed during cleanup")
+        if not files:
+            raise ReviewRequired("empty task")
+        seen[key] = torrent
+        for f in files:
+            if f["path"] in group["targets"]:
+                if final and group["partial"]:
+                    if not (f.get("priority") == 0 or
+                            (key in group["paused"] and _stopped(torrent))):
+                        raise ReviewRequired("mirror file is still selected")
+                elif not final and f.get("progress") != 1:
+                    raise ReviewRequired("download is no longer complete")
+            if f["path"] in group["previous"] and f.get("priority") != 0 and not _stopped(torrent):
+                raise ReviewRequired("retired file reselected")
+    missing = set(group["members"]) - set(seen)
+    if missing - set(group["intent"]):
+        raise ReviewRequired("task missing without durable deletion intent")
+    if final and not group["partial"] and seen:
+        raise RetryRequired("waiting for qB to retire every task")
+    return seen
+
+
+def _cross_apply(qb, plan, journal, state, check):
+    """辅种先于原种撤销，逐个记录意图。禁止下载器删除数据文件。"""
+    group = plan["cross"]
+    seen = _cross_check(qb, plan)
+    if state in {"qb_applied", "unlinking", "source_removed"}:
+        return
+    for key in sorted(group["members"], key=lambda k: k == group["primary"]):
+        if key not in seen:
+            continue
+        check()
+        member = group["members"][key]
+        current = [i for i in qb.torrents() if str(i.get("hash")).lower() == key]
+        if len(current) != 1 or _member(current[0], _file_paths(current[0], qb.files(key))) != member:
+            raise ReviewRequired("task changed before mutation")
+        if group["partial"]:
+            idx, = [index for path, _, index in member["files"] if path == plan["source"]]
+            try:
+                qb.set_priority(key, [idx], 0)
+            except (OSError, RetryRequired):
+                pass
+            selected = [f for f in _file_paths(current[0], qb.files(key)) if f["index"] == idx]
+            if len(selected) != 1 or selected[0].get("priority") != 0:
+                qb.pause(key)
+                if not any(str(t.get("hash")).lower() == key and _stopped(t) for t in qb.torrents()):
+                    raise RetryRequired("unable to verify stopped mirror")
+                if key not in group["paused"]:
+                    group["paused"].append(key)
+                _save(journal, plan, "deselecting")
+        else:
+            if key not in group["intent"]:
+                group["intent"].append(key)
+            _save(journal, plan, "deleting_task")
+            qb.delete(key, delete_files=False)
+            if any(str(t.get("hash")).lower() == key for t in qb.torrents()):
+                raise RetryRequired("qB task deletion not yet confirmed")
+            group["removed"].append(key)
+            _save(journal, plan, "deleting_task")
+    _save(journal, plan, "qb_applied")
+
+
+def _cross_result(plan):
+    """返回清理范围供队列去重。"""
+    g = plan["cross"]
+    return dict(status="complete", reason="IYUU group verified", dest=plan["dest"],
+                partial=g["partial"], hash=g["primary"], tasks=len(g["members"]),
+                paused=bool(g["paused"]), covered=[r["dest"] for r, fp in g["targets"].values()])
+
+
+def _run_cross(db_path, plan, state, qb, journal, reference_check):
+    """外部任务和删除文件之间再次验证引用，事务只覆盖本地最终检查和清理。"""
+    group = plan["cross"]
+    missing = state in ("unlinking", "source_removed")
+    paths = {p: fp for p, (_, fp) in group["targets"].items()}
+    paths.update(group["residuals"])
+
+    def check():
+        """不持有 MoviePilot 写锁执行外部查询。"""
+        with _database(db_path, readonly=True) as db:
+            _cross_owns(db, plan, missing)
+
+    check()
+    if reference_check:
+        reference_check(set(paths))
+    _cross_apply(qb, plan, journal, state, check)
+    _cross_check(qb, plan, final=True)
+    if reference_check:
+        reference_check(set(paths))
+    with _database(db_path) as db:
+        db.execute("BEGIN IMMEDIATE")
+        _cross_owns(db, plan, missing)
+        _save(journal, plan, "unlinking")
+        for path, fp in paths.items():
+            if path in group["targets"]:
+                _absent(group["targets"][path][0]["dest"])
+            if os.path.lexists(path):
+                if _canonical(path) != path or _fingerprint(path) != fp:
+                    raise ReviewRequired("file replaced before unlink")
+                os.unlink(path)
+        _save(journal, plan, "source_removed")
+        for row, fp in group["targets"].values():
+            _absent(row["dest"])
+            db.execute("DELETE FROM transferhistory WHERE id=?", (row["id"],))
+        if group["partial"]:
+            if plan["owner"]:
+                db.execute("UPDATE downloadfiles SET state=0 WHERE id=?", (plan["owner"]["id"],))
+            else:
+                t = plan["tombstone"]
+                db.execute("INSERT INTO downloadfiles (" + ",".join(t) + ") VALUES (" +
+                           ",".join("?" for _ in t) + ")", tuple(t.values()))
+        else:
+            db.executemany("DELETE FROM downloadfiles WHERE id=?", [(r["id"],) for r in group["downloads"]])
+            db.execute("DELETE FROM downloadhistory WHERE id=?", (group["master"]["id"],))
+        db.commit()
+    _finish_cross(journal, plan)
+    return _cross_result(plan)
+
+
+def _finish_cross(journal, plan):
+    """标记被同一整包覆盖的旧复核记录，只更新当时的同一文件代次。"""
+    for path, (row, fp) in plan["cross"]["targets"].items():
+        if path == plan["source"]:
+            continue
+        state, sibling = _load(journal, row["dest"])
+        if (state == "planned" and sibling and sibling["transfer"] == row and
+                sibling["fingerprint"] == fp and "hash" not in sibling and "cross" not in sibling):
+            _save(journal, sibling, "complete", "covered by " + plan["job"], "complete")
+    _save(journal, plan, "complete", outcome="complete")
+
+
+def _run(db_path, dest, library, sources, qb, journal, *, expected_fingerprint=_UNSET,
+         batch=None, reference_check=None):
     expected_fingerprint = _expected_fingerprint(expected_fingerprint)
     state, plan = _load(journal, dest)
     if (plan and state != "complete" and expected_fingerprint is not _UNSET and
@@ -547,6 +860,14 @@ def _run(db_path, dest, library, sources, qb, journal, *, expected_fingerprint=_
     with _database(db_path, readonly=True) as conn:
         row = _transfer(conn, dest)
         if row is None:
+            if plan and "cross" in plan and state in {"source_removed", "complete"}:
+                if expected_fingerprint is not _UNSET and expected_fingerprint != plan["fingerprint"]:
+                    raise ReviewRequired("wrong IYUU generation")
+                for src, (record, _) in plan["cross"]["targets"].items():
+                    if os.path.lexists(src) or os.path.lexists(record["dest"]):
+                        raise ReviewRequired("source or destination recreated after cleanup")
+                _finish_cross(journal, plan)
+                return _cross_result(plan)
             if plan and state in {"unlinking", "source_removed", "complete"}:
                 if expected_fingerprint is not _UNSET and plan["fingerprint"] != expected_fingerprint:
                     raise ReviewRequired("receiver source fingerprint disagrees with cleanup journal generation")
@@ -587,8 +908,15 @@ def _run(db_path, dest, library, sources, qb, journal, *, expected_fingerprint=_
         owner = _plan_owns(conn, plan, allow_missing)
         if owner != plan["owner"]:
             raise ReviewRequired("download record changed since cleanup was planned")
+        if "cross" in plan:
+            return _run_cross(db_path, plan, state, qb, journal, reference_check)
         if "hash" not in plan:
-            torrent, files, target = _mapping(qb, row, source)
+            mapping = _mapping(qb, row, source)
+            if isinstance(mapping, list):
+                plan["cross"] = _cross_plan(conn, plan, mapping, batch, journal)
+                _save(journal, plan, state)
+                return _run_cross(db_path, plan, state, qb, journal, reference_check)
+            torrent, files, target = mapping
             key = str(torrent["hash"]).lower()
             owner_hash = str((owner or {}).get("download_hash") or "").lower()
             if owner_hash and owner_hash != key:
@@ -698,7 +1026,8 @@ def _run(db_path, dest, library, sources, qb, journal, *, expected_fingerprint=_
     return result
 
 
-def cleanup(db_path, dest, library_root, source_roots, qb, journal, *, expected_fingerprint=_UNSET):
+def cleanup(db_path, dest, library_root, source_roots, qb, journal, *, expected_fingerprint=_UNSET,
+            batch=None, reference_check=None):
     """Clean exactly one absent destination; never infer authorization from absence.
 
     Caller must retain retry results in its durable event queue. manual_review
@@ -721,7 +1050,8 @@ def cleanup(db_path, dest, library_root, source_roots, qb, journal, *, expected_
         with _journal(journal) as journal_conn:
             try:
                 return _run(db_path, dest, library, sources, qb, journal_conn,
-                            expected_fingerprint=expected_fingerprint)
+                            expected_fingerprint=expected_fingerprint, batch=batch,
+                            reference_check=reference_check)
             except Exception as exc:
                 state, plan = _load(journal_conn, dest)
                 if plan:

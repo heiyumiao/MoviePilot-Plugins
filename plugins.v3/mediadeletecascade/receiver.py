@@ -118,19 +118,89 @@ def correlate(event, text, window=120):
 class DurableQueue:
     def __init__(self, path):
         self.path = str(path)
+        self._enqueue_lock = threading.Lock()
+        self.inbox = Path(self.path + ".pending")
         with self.connect() as db:
             db.execute('CREATE TABLE IF NOT EXISTS jobs (key TEXT PRIMARY KEY, event TEXT NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, due REAL NOT NULL, result TEXT, notified INTEGER NOT NULL DEFAULT 0)')
 
     def connect(self):
         return database(self.path)
 
+    @staticmethod
+    def event_key(event):
+        return hashlib.sha256((str(event['ServerId']) + ':' + identity(event['ItemId']) + ':' + timestamp(event['UtcTimestamp']).isoformat()).encode()).hexdigest()
+
+    @staticmethod
+    def insert(db, key, event):
+        return db.execute("INSERT OR IGNORE INTO jobs(key,event,status,due) VALUES(?,?,?,?)",
+                          (key, json.dumps(event), "pending", time.time())).rowcount == 1
+
     def enqueue(self, event):
-        key = hashlib.sha256((str(event['ServerId']) + ':' + identity(event['ItemId']) + ':' + timestamp(event['UtcTimestamp']).isoformat()).encode()).hexdigest()
-        with self.connect() as db:
-            cursor = db.execute('INSERT OR IGNORE INTO jobs(key,event,status,due) VALUES(?,?,?,?)', (key, json.dumps(event), 'pending', time.time()))
-            return bool(cursor.rowcount)
+        """Keep concurrent scans out of the SQLite writer queue."""
+        key = self.event_key(event)
+        if self._enqueue_lock.acquire(blocking=False):
+            try:
+                with self.connect() as db:
+                    db.execute("PRAGMA busy_timeout=250")
+                    return self.insert(db, key, event)
+            except sqlite3.OperationalError as exc:
+                if getattr(exc, "sqlite_errorcode", 0) & 255 not in (sqlite3.SQLITE_BUSY,sqlite3.SQLITE_LOCKED):
+                    raise
+            finally:
+                self._enqueue_lock.release()
+        return self.spool(key, event)
+
+    def spool(self, key, event):
+        """Publish only fully written records. Never accept caller-supplied paths."""
+        self.inbox.mkdir(mode=0o700, exist_ok=True)
+        if self.inbox.is_symlink():
+            raise OSError("Invalid pending queue")
+        temp = self.inbox / (uuid.uuid4().hex + ".tmp")
+        dest = self.inbox / (key + ".json")
+        try:
+            with os.fdopen(os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w", encoding="utf8") as f:
+                json.dump(event,f)
+                f.flush()
+                os.fsync(f.fileno())
+            try:
+                os.link(temp,dest)
+            except FileExistsError:
+                return False
+            if os.name == "posix":
+                fd = os.open(self.inbox, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+            return True
+        finally:
+            temp.unlink(missing_ok=True)
+
+    def drain(self):
+        """Commit a batch before unlinking. The SQL key handles interrupted retries."""
+        if not self.inbox.is_dir() or self.inbox.is_symlink():
+            return
+        pending = []
+        for p in self.inbox.glob("*.json"):
+            if not p.is_file() or p.is_symlink() or not re.fullmatch("[a-f0-9]{64}",p.stem):
+                continue
+            try:
+                event = parse_event({"channel":"jellyfin","json_object":json.loads(p.read_text("utf8"))})
+            except (ValueError, FileNotFoundError):
+                continue
+            if event and self.event_key(event) == p.stem:
+                pending.append((p,event))
+                if len(pending) >= 256:
+                    break
+        if pending:
+            with self._enqueue_lock, self.connect() as db:
+                for p,event in pending:
+                    self.insert(db,p.stem,event)
+            for p,event in pending:
+                p.unlink(missing_ok=True)
 
     def next_job(self):
+        self.drain()
         with self.connect() as db:
             db.row_factory = sqlite3.Row
             row = db.execute("SELECT * FROM jobs WHERE status IN ('pending','retry') AND due<=? ORDER BY due LIMIT 1", (time.time(),)).fetchone()
@@ -323,6 +393,64 @@ class Receiver:
                                             item.st_mtime_ns, item.st_ctime_ns]
         return captured
 
+    def check_references(self, sources):
+        """核对 Jellyfin 全库路径、符号链接、本地 STRM 和直接挂载的下载目录。"""
+        from .cleanup import ReviewRequired, RetryRequired
+
+        def linked(path):
+            """拒绝直接、符号链接或目录引用。"""
+            if not isinstance(path, str) or not path.startswith('/'):
+                return
+            resolved = os.path.realpath(path) if os.path.islink(path) else os.path.normpath(path)
+            if resolved in ancestors or resolved in sources:
+                raise ReviewRequired('Jellyfin still references this download')
+
+        def inaccessible(error):
+            """目录不可读时不能继续清理。"""
+            raise error
+
+        ancestors = {str(p) for s in sources for p in Path(s).parents}
+        libraries = self.client.get('/Library/VirtualFolders')
+        if not libraries:
+            raise RetryRequired('Jellyfin library inventory unavailable')
+        roots = set(self.library_roots)
+        for lib in libraries:
+            for path in lib.get('Locations') or []:
+                linked(path)
+                if os.path.isdir(path):
+                    roots.add(os.path.realpath(path))
+        offset = 0
+        count = None
+        while count is None or offset < count:
+            data = self.client.get('/Items?Recursive=true&Fields=Path&Limit=1500&StartIndex=' + str(offset))
+            if not data.get('Items') or (count is not None and count != data['TotalRecordCount']):
+                raise RetryRequired('Jellyfin library inventory incomplete or changed')
+            count = data['TotalRecordCount']
+            for item in data['Items']:
+                path = item.get('Path')
+                if path in sources:
+                    raise ReviewRequired('Jellyfin indexes the source file directly')
+                if path and path.startswith('/') and os.path.islink(path):
+                    linked(path)
+            offset += len(data['Items'])
+        for base in roots:
+            if any(base != other and child(base, other) for other in roots):
+                continue
+            for parent, dirs, files in os.walk(base, onerror=inaccessible):
+                for name in dirs + files:
+                    p = os.path.join(parent, name)
+                    if os.path.islink(p):
+                        linked(p)
+                    if name.lower().endswith('.strm') and os.path.isfile(p):
+                        if os.path.getsize(p) > 1024 * 1024:
+                            raise ReviewRequired('oversized STRM needs review')
+                        for line in Path(p).read_text(encoding='utf-8-sig').splitlines():
+                            value = urllib.parse.unquote(line.strip())
+                            if value.startswith('file://'):
+                                value = urllib.parse.urlsplit(value).path
+                            if value and '://' not in value:
+                                linked(os.path.realpath(os.path.join(parent, value)))
+
     def process(self, event, persist=None):
         from .cleanup import cleanup, configured_qb
         if self.server_id is None:
@@ -379,15 +507,27 @@ class Receiver:
             else:
                 try:
                     qb = configured_qb(self.db_path, dest)
+                    scope = None
+                    if proof.get('directory'):
+                        scope = {'targets': [r for r in targets if r['dest'] not in finished
+                                             and child(r['dest'], proof['path'])],
+                                 'generations': plan.get('generations', {})}
                     result = cleanup(self.db_path, dest, root, self.source_roots, qb, self.journal,
-                                     expected_fingerprint=generation)
+                                     expected_fingerprint=generation, batch=scope,
+                                     reference_check=self.check_references)
                 except ValueError as error:
                     result = {'status': 'manual_review', 'reason': str(error), 'dest': dest}
+            covered = result.pop('covered', [])
+            if result['status'] == 'complete':
+                for path in covered:
+                    finished[path] = dict(result, dest=path)
             results.append(result)
             if result['status'] != 'retry':
                 finished[dest] = result
                 if persist:
                     persist(event)
+            if result['status'] == 'retry':
+                break
         status = 'complete'
         if any(row['status'] == 'retry' for row in results):
             status = 'retry'

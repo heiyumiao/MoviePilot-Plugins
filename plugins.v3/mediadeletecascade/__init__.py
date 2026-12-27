@@ -19,7 +19,7 @@ from app.sdk.logging import logger
 from app.plugins import _PluginBase
 from app.schemas import NotificationType
 from app.sdk.events import eventmanager
-from app.schemas.types import EventType
+from app.schemas.types import EventType, ChainEventType
 from app.chain.storage import StorageChain
 from app import schemas
 
@@ -206,11 +206,12 @@ class MediaDeleteCascade(_PluginBase):
     # 插件名称
     plugin_name = "媒体删除联动清理"
     # 插件描述
-    plugin_desc = "同步清理 Jellyfin 已删除影片的下载源和 MoviePilot 记录，支持整季种子按集处理。"
+    plugin_desc = "联动清理 Jellyfin 删片，支持新完结订阅的整季换版、验收与旧版清理。"
     # 插件图标
     plugin_icon = "Ombi_A.png"
     # 插件版本
-    plugin_version = "0.2.0"
+    plugin_version = "0.6.1"
+    _season_queue = None
     # 插件作者
     plugin_author = "heiyu"
     # 作者主页
@@ -354,6 +355,12 @@ class MediaDeleteCascade(_PluginBase):
                 self._jf_receiver = None
                 logger.error("Jellyfin 删除联动启动失败；请检查服务器及根目录配置")
                 raise
+            if (config or {}).get("season_mode", "off") != "off":
+                try:
+                    from .season import SeasonQueue
+                    self._season_queue = SeasonQueue(self._jf_receiver, self.get_data_path(), config)
+                except Exception as exc:
+                    logger.error("整季换版未启动，保留 Jellyfin 删除联动。错误类型 %s", type(exc).__name__)
             return
 
         # 初始化延迟删除队列
@@ -954,6 +961,7 @@ class MediaDeleteCascade(_PluginBase):
         }
 
     def get_page(self) -> List[dict]:
+        """展示完结换版进度和原有的删除历史。"""
         history = self.get_data("history") or []
         summary = {
             "total": len(history),
@@ -991,6 +999,20 @@ class MediaDeleteCascade(_PluginBase):
                 },
             },
         ]
+        queue = getattr(self, "_season_queue", None)
+        if queue:
+            labels = {"wait":"等待匹配", "submit":"已选全集", "download":"下载中", "switch":"正在换版",
+                      "verify":"验收入库", "clean":"复核清理", "kept":"保留旧版", "preview":"预览",
+                      "done":"完成", "review":"需复核"}
+            panels = [{"component":"div", "props":{"class":"text-h6 mb-2"}, "text":"新完结订阅 · 整季换版"}]
+            for info, phase, reason, stamp in queue.recent():
+                panels.append({"component":"VAlert", "props":{"variant":"tonal", "class":"mb-2",
+                    "type":"warning" if phase=="review" else "info",
+                    "text":f"{info['name']} S{info['season']:02} · {labels.get(phase,phase)} · {reason} · "
+                           + datetime.fromtimestamp(stamp).strftime("%m-%d %H:%M")}})
+            if len(panels) == 1:
+                panels.append({"component":"div", "text":"正在等待新的普通电视剧订阅完成，历史订阅不会自动换版。"})
+            contents[0:0] = panels
         if not history:
             contents.append(
                 {
@@ -1105,6 +1127,10 @@ class MediaDeleteCascade(_PluginBase):
         """
         退出插件
         """
+        queue = getattr(self, "_season_queue", None)
+        if queue:
+            queue.stop.set()
+            self._season_queue = None
         logger.debug("开始停止服务")
         cancel_legacy = getattr(self, "_jf_cancel_legacy", False) or getattr(self, "_jf_enabled", False)
         if not cancel_legacy:
@@ -2224,8 +2250,56 @@ class MediaDeleteCascade(_PluginBase):
             self.post_message(mtype=NotificationType.SiteMessage,
                               title="Jellyfin 删除联动 · " + label, text=text)
 
+    @eventmanager.register(ChainEventType.ResourceSelection)
+    def season_selection(self, event):
+        """只筛选普通自动订阅的电影或整季候选，保留追更分集。"""
+        self._season_filter(event, False)
+
+    @eventmanager.register(ChainEventType.ResourceSubmit)
+    def season_submit(self, event):
+        """在提交前复核电影或整季分辨率和体积。"""
+        self._season_filter(event, True)
+
+    def _season_filter(self, event, submit):
+        queue = self._season_queue
+        if (not queue or queue.stop.is_set() or queue.mode not in ("replace","clean")
+                or queue.quality != "compact" or queue.receiver.environment != "production"):
+            return
+        try:
+            from .season_host import filter_event
+            filter_event(queue.receiver.db_path, event.event_data, submit)
+        except Exception as exc:
+            logger.warning("订阅全集筛选异常，错误类型 %s", type(exc).__name__)
+
+    @eventmanager.register(EventType.SubscribeComplete)
+    def season_complete(self, event):
+        """只接收服务开启后宿主发布的普通订阅完成事件。"""
+        queue = self._season_queue
+        if not queue:
+            return
+        try:
+            payload = event.event_data
+            if hasattr(payload, "model_dump"):
+                payload = payload.model_dump(mode="json")
+            queue.enqueue(payload)
+        except Exception as exc:
+            logger.warning("整季换版事件无法入队，错误类型 %s", type(exc).__name__)
+
+    def get_service(self):
+        """使用宿主调度器，每十分钟检查到期的换版任务。"""
+        return [{"id":self.__class__.__name__+".Seasons", "name":"新完结订阅 · 整季换版",
+                 "trigger":"interval", "func":self.check_seasons, "kwargs":{"minutes":10}}] if self._season_queue else []
+
+    def check_seasons(self):
+        """运行一次计划任务，停用时不再处理。"""
+        queue = self._season_queue
+        if queue:
+            queue.tick()
+
     def get_form(self):
+        """提供既有联动选项和原生换版控制。"""
         form, defaults = self._get_original_form()
+        defaults.update(season_mode="off", season_quality="preserve")
         defaults.update(jf_enabled=False, jf_environment="production", jf_server_name="",
                         jf_library_roots="", jf_source_roots="")
         fields = [
@@ -2237,6 +2311,18 @@ class MediaDeleteCascade(_PluginBase):
             {"component": "VTextarea", "props": {"model": "jf_library_roots", "label": "媒体库硬链接根目录（每行一个）", "rows": 3}},
             {"component": "VTextarea", "props": {"model": "jf_source_roots", "label": "允许清理的下载源根目录（每行一个）", "rows": 3}},
         ]
+        fields.extend([
+            {"component":"VDivider", "props":{"class":"my-4"}},
+            {"component":"VAlert", "props":{"type":"info","variant":"tonal",
+             "text":"整季换版须开启 Jellyfin 模式。仅处理新完结普通订阅。预览只分析候选，不提交任务。自动清理将在新版逐集验收至少一小时后删除无其他引用的旧文件、原种、辅种和记录。"}},
+            {"component":"VSelect","props":{"model":"season_mode","label":"新完结订阅的处理方式",
+             "items":[{"title":title,"value":value} for value,title in (
+                ("off","关闭"),("preview","仅预览"),("replace","换版并保留原件"),("clean","换版并自动清理旧版"))]}},
+            {"component":"VSelect","props":{"model":"season_quality","label":"订阅画质 · 电影和整季",
+             "items":[{"title":title,"value":value} for value,title in (
+                ("compact","优先 4K（电影 ≤20 GiB，整季 ≤50 GiB），其次 1080p、720p，最后选最小的超限 4K"),
+                ("preserve","任何一集都不降分辨率"),("1080","允许统一至 1080p"),("2160","仅 4K"))]}},
+        ])
         form[0]["content"].append({"component": "VRow", "content": [
             {"component": "VCol", "props": {"cols": 12}, "content": fields}]})
         return form, defaults

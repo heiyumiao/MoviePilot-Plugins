@@ -99,6 +99,149 @@ class CleanupTests(unittest.TestCase):
         with connect(self.db) as conn:
             return conn.execute("SELECT * FROM " + table).fetchall()
 
+    def mirrors(self, extra=False):
+        """构造原种和两个文件顺序不同的 IYUU 辅种。"""
+        if extra:
+            other = self.source / 'other.mkv'
+            other.write_bytes(b'other')
+            self.qb.contents['abc'].append(dict(index=1, name=other.name, progress=1, priority=1))
+            with connect(self.db) as db:
+                db.execute("INSERT INTO transferhistory VALUES(2,?,?,1,'abc','qb','local')",
+                           (str(other),str(self.library / other.name)))
+                db.execute("INSERT INTO downloadfiles VALUES(2,?,?,?,1,'abc','qb')",
+                           (str(other),str(self.source),other.name))
+        for key, label in [('abc','MOVIEPILOT'),('def','IYUU自动辅种'),('012','IYUU自动辅种')]:
+            self.qb.items[key] = dict(self.qb.items['abc'], hash=key, added_on=123, name='series', tags=label)
+            order = self.qb.files('abc')[::-1] if key == 'def' else self.qb.files('abc')
+            self.qb.contents[key] = [dict(f, index=n, size=5) for n,f in enumerate(order)]
+
+    def batch(self):
+        """按两条已验证整理记录构造整季删除请求。"""
+        with connect(self.db) as db:
+            db.row_factory=sqlite3.Row
+            rows=[dict(r) for r in db.execute('SELECT * FROM transferhistory')]
+        return dict(targets=rows,generations={str(r['id']):self.engine._fingerprint(r['src']) for r in rows})
+
+    def test_iyuu_full_batch_clean(self):
+        self.mirrors(True)
+        checks=[]
+        result=self.call(batch=self.batch(), reference_check=checks.append)
+        self.assertEqual(result['status'],'complete',result)
+        self.assertEqual(len(checks),2)
+        self.assertEqual(len(result['covered']),2)
+        self.assertEqual(self.qb.deleted[-1],'abc')
+        self.assertCountEqual(self.qb.deleted,['012','def','abc'])
+        self.assertFalse(list(self.source.iterdir()))
+        for t in ('transferhistory','downloadhistory','downloadfiles'):
+            self.assertFalse(self.rows(t))
+        self.assertEqual(self.call()['status'],'complete')
+
+    def test_iyuu_single_episode_keeps_all_tasks_until_last(self):
+        self.mirrors(True)
+        result=self.call()
+        self.assertEqual(result['status'],'complete',result)
+        self.assertTrue(result['partial'])
+        self.assertEqual(len(self.qb.items),3)
+        for key in self.qb.items:
+            self.assertEqual({f['name']:f['priority'] for f in self.qb.files(key)},
+                             {'other.mkv':1,'episode.mkv':0})
+        self.dest=self.library/'other.mkv'
+        self.assertEqual(self.call()['status'],'complete')
+        self.assertEqual(len(self.qb.deleted),3)
+
+    def test_iyuu_one_other_hardlink_blocks_whole_batch(self):
+        self.mirrors(True)
+        batch=self.batch()
+        os.link(self.source/'other.mkv',self.library/'shared.mkv')
+        self.assertEqual(self.call(batch=batch)['status'],'manual_review')
+        self.assertTrue(self.src.exists())
+        self.assertFalse(self.qb.deleted)
+
+    def test_iyuu_unrelated_task_and_mismatched_manifest_block(self):
+        self.mirrors()
+        self.qb.items['def']['tags']='other'
+        self.assertEqual(self.call()['status'],'manual_review')
+        self.qb.items['def']['tags']='IYUU自动辅种'
+        self.qb.contents['def'][0]['size']=10
+        self.assertEqual(self.call()['status'],'manual_review')
+        self.assertFalse(self.qb.deleted)
+        self.assertTrue(self.src.exists())
+
+    def test_iyuu_new_task_during_delete_blocks_unlink(self):
+        self.mirrors()
+        original=self.qb.delete
+        def mutate(*args,**kwargs):
+            original(*args,**kwargs)
+            self.qb.items['aaa']=dict(hash='aaa', save_path=str(self.source))
+            self.qb.contents['aaa']=self.qb.files('abc')
+        self.qb.delete=mutate
+        self.assertEqual(self.call()['status'],'manual_review')
+        self.assertTrue(self.src.exists())
+
+    def test_iyuu_ambiguous_network_failure_is_resumable(self):
+        self.mirrors()
+        original=self.qb.delete
+        def lost(*args,**kwargs):
+            original(*args,**kwargs)
+            raise ConnectionError('lost after delete')
+        self.qb.delete=lost
+        self.assertEqual(self.call()['status'],'retry')
+        self.assertTrue(self.src.exists())
+        self.qb.delete=original
+        self.assertEqual(self.call()['status'],'complete')
+        self.assertEqual(self.qb.deleted[-1],'abc')
+        self.assertCountEqual(self.qb.deleted,['012','def','abc'])
+
+    def test_iyuu_replaced_torrent_during_retry_blocks_cleanup(self):
+        self.mirrors()
+        original=self.qb.delete
+        self.qb.delete=lambda *a,**k: (_ for _ in ()).throw(ConnectionError('offline'))
+        self.assertEqual(self.call()['status'],'retry')
+        self.qb.delete=original
+        self.qb.items['def']['added_on']=890
+        self.assertEqual(self.call()['status'],'manual_review')
+        self.assertTrue(self.src.exists())
+        self.assertFalse(self.qb.deleted)
+
+    def test_iyuu_other_library_direct_reference_blocks_cleanup(self):
+        self.mirrors()
+        def check(paths):
+            self.assertIn(os.path.normcase(str(self.src)),paths)
+            raise self.engine.ReviewRequired('other library')
+        self.assertEqual(self.call(reference_check=check)['status'],'manual_review')
+        self.assertFalse(self.qb.deleted)
+        self.assertTrue(self.src.exists())
+
+    def test_iyuu_partial_pause_fallback(self):
+        self.mirrors(True)
+        self.qb.ignore_priority=True
+        self.assertTrue(self.call()['paused'])
+        self.assertTrue(all(t['state']=='pausedUP' for t in self.qb.torrents()))
+        self.dest=self.library/'other.mkv'
+        self.assertEqual(self.call()['status'],'complete')
+
+    def test_iyuu_changed_sibling_generation_prevents_removal(self):
+        self.mirrors(True)
+        batch=self.batch()
+        (self.source/'other.mkv').write_bytes(b'newer file')
+        self.assertEqual(self.call(batch=batch)['status'],'manual_review')
+        self.assertFalse(self.qb.deleted)
+        self.assertTrue(self.src.exists())
+
+    def test_iyuu_mid_unlink_retries_unchanged_files(self):
+        self.mirrors(True)
+        batch=self.batch()
+        unlink=os.unlink
+        def fail_second(path):
+            if str(path).endswith('other.mkv'):
+                raise OSError('blocked')
+            unlink(path)
+        with patch.object(self.engine.os,'unlink',side_effect=fail_second):
+            self.assertEqual(self.call(batch=batch)['status'],'retry')
+        self.assertEqual(self.call(batch=batch)['status'],'complete')
+        self.assertEqual(len(self.qb.deleted),3)
+        self.assertFalse(self.rows('transferhistory'))
+
     def test_last_file_removes_only_owned_source_and_records(self):
         sidecar = self.source / "unknown.nfo"
         sidecar.write_text("keep")
