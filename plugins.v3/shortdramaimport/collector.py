@@ -214,7 +214,8 @@ def epmatch(d, g):
 class Collector:
     """每次检查独立持有运行状态，使用文件锁防止重入。"""
 
-    def __init__(self, state, database, endpoint, token, stopped, source, library, downloader="", allow_local=False):
+    def __init__(self, state, database, endpoint, token, stopped, source, library, downloader="", allow_local=False,
+                 fallback=None):
         """接收 MoviePilot 的数据目录、本机接口和停止信号。"""
         self.src, self.dst = Path(source), Path(library)
         for root in (self.src, self.dst):
@@ -230,6 +231,7 @@ class Collector:
         self.token = token
         self.stopped = stopped
         self.allow_local = allow_local
+        self.fallback = fallback
         self.info = []
         self.issues = []
         self.ledger = state / "completed.json"
@@ -268,6 +270,7 @@ class Collector:
                 import fcntl
 
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.issues, self.info = [], []
             self.done = (
                 json.loads(self.ledger.read_text(encoding="utf-8"))
                 if self.ledger.exists()
@@ -384,7 +387,7 @@ class Collector:
                 if s.cookies.get("SID"):
                     call("POST", "auth/logout")
 
-    def manual(self, files, preview):
+    def manual(self, files, preview, did=""):
         """调用原生预览或硬链接整理。"""
         obj = dict(
             fileitems=[transfer_item(f) for f in files],
@@ -398,11 +401,14 @@ class Collector:
             skip_success=True,
             scrape=True,
         )
+        if did:
+            require(did.isdigit(), "invalid Douban ID")
+            obj.update(media_source="douban", media_id=did)
         return self.api("transfer/manual", obj, background="true")
 
-    def inspect_plan(self, files):
+    def inspect_plan(self, files, did=""):
         """只接受季集一致、不覆盖现有文件的预览结果。"""
-        result = self.manual(files, True)
+        result = self.manual(files, True, did)
         rows = (result.get("data") or {}).get("items") or []
         require(len(rows) == len(files) and {Path(r["source"]) for r in rows} == set(files),
                 "preview source mismatch")
@@ -510,6 +516,14 @@ class Collector:
                 (len(str(self.src)) + 1, str(self.src) + os.sep),
             )
         }
+        failed = set()
+        if self.fallback:
+            failed = {r[0] for r in self.c.execute(
+                "SELECT p.src_path FROM transferpending p JOIN transferhistory h "
+                "ON h.id=p.terminal_history_id AND h.src=p.src_path "
+                "WHERE p.execution_state='failed' AND h.failure_stage='recognition' "
+                "AND h.status=0 AND substr(p.src_path,1,?)=?",
+                (len(str(self.src)) + 1, str(self.src) + os.sep))}
         needs_refresh = False
         for folder, files, ids in jobs:
             if self.stopped():
@@ -539,11 +553,34 @@ class Collector:
                     self.done["roots"][namekey(folder)] = ids
                     continue
                 if not todo:
+                    if self.fallback and files and all(str(f) in failed for f in files):
+                        # Never resubmit an existing MoviePilot task behind the user's back.
+                        did = self.fallback(files)
+                        hint = f"建议核对豆瓣 ID {did}" if did else "未确认唯一候选"
+                        self.issues.append(f"{folder.name[:50]} 已有识别失败记录，{hint}，未重提")
                     continue
                 if self.stopped():
                     break
                 todo.sort()
-                first = self.inspect_plan(todo[:1])
+                previous = self.done.get("ai_batches", {}).get(namekey(folder))
+                if previous and previous["ids"] != ids:
+                    previous = None
+                require(not previous or self.fallback, "此包此前已由 DeepSeek 匹配，请复核后继续")
+                first = self.inspect_plan(todo[:1]) if not previous else None
+                did = ""
+                if first is None and self.fallback and (previous or not (folder / "tvshow.nfo").exists()):
+                    if active:
+                        continue
+                    require(previous or len(todo) == len(files), "部分剧集已有记录，不自动切换媒体条目")
+                    did = self.fallback(files)
+                    require(not previous or previous["id"] == did, "豆瓣候选变化，请复核后继续")
+                    if did:
+                        first = self.inspect_plan(todo[:1], did)
+                        require(first, "DeepSeek 候选未通过 MoviePilot 预览")
+                        self.info.append(f"{folder.name[:50]} DeepSeek 候选豆瓣 ID {did} 预览通过")
+                    else:
+                        self.issues.append(f"{folder.name[:50]} 识别失败，DeepSeek 未确认候选，暂停补录")
+                        continue
                 if first is None:
                     require(self.allow_local, "未开启本地 NFO 补录")
                     require(
@@ -559,17 +596,20 @@ class Collector:
                 else:
                     # Retain native MoviePilot history. Keep each scheduler run bounded.
                     selected = todo[:12]
-                    targets = self.inspect_plan(selected)
+                    targets = self.inspect_plan(selected, did)
                     require(
                         targets and len(targets) == len(selected), "invalid targets"
                     )
                     require(
-                        all(fingerprint(f) == files[f] for f in selected),
+                        all(fingerprint(f) == files[f] for f in (files if did else selected)),
                         "source changed",
                     )
                     if self.stopped():
                         break
-                    result = self.manual(selected, False)
+                    if did:
+                        self.done.setdefault("ai_batches", {})[namekey(folder)] = dict(ids=ids, id=did)
+                        self.save()
+                    result = self.manual(selected, False, did)
                     require(result.get("success"), "MoviePilot submission error")
                     for f in selected:
                         self.done["submitted"][namekey(f)] = time.time()

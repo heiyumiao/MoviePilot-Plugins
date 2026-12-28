@@ -21,6 +21,8 @@ from app.sdk.config import settings
 from app.sdk.logging import logger
 from app.sdk.media import MediaInfo, MetaInfo
 from app.sdk.plugin import ModuleManager
+from . import fallback
+from .collector import ep
 
 
 def key(text):
@@ -216,6 +218,17 @@ class Recognition:
         self._gate = Lock()
         self._next = 0.0
         self._resolve_cached = lru_cache(maxsize=256)(self._discover)
+
+    def choose_pack(self, files):
+        """Only audited local short-drama packs reach this callback."""
+        if not self._enabled or not self.aliases or self._cfg.get("observe", True):
+            return ""
+        from app.runtime.settings import get_runtime_setting
+        show = fallback.pack(files, MetaInfo, ep)
+        if not show or pinned_alias(self.aliases, show["title"], show["year"], show["season"]):
+            return ""
+        return fallback.resolve(self.aliases.with_name("deepseek-cache.json"), show,
+                                DoubanApi(), compatible_season, VERIFIED, get_runtime_setting)
 
     def _lookup(self, name, year, season):
         # The host owns the shared API client. No nested recognition chain.

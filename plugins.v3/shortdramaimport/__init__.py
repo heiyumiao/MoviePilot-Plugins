@@ -19,10 +19,10 @@ class ShortDramaImport(_PluginBase):
 
     plugin_name = "短剧自动补录"
     plugin_desc = (
-        "TMDB 优先，豆瓣按正名和别名补识别。检查已完成短剧的缺集与重复视频，异常包暂停补录，正常包以硬链接补录。"
+        "核查短剧缺集与重复视频，异常包暂停补录。TMDB、豆瓣识别失败时可用 DeepSeek 核对候选，预览通过后硬链接补录。"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.2.0"
+    plugin_version = "1.3.0"
     plugin_label = "媒体整理"
     plugin_author = "heiyu"
     author_url = "https://github.com/heiyumiao/MoviePilot-Plugins"
@@ -36,7 +36,7 @@ class ShortDramaImport(_PluginBase):
     defaults = {
         "enabled": False, "interval": 5, "onlyonce": False, "allow_local": False,
         "scan": True, "downloader": "", "douban": False, "observe": True,
-        "short": True, "align_tmdb": True,
+        "short": True, "align_tmdb": True, "deepseek": False,
     }
 
     def init_plugin(self, config=None):
@@ -97,6 +97,7 @@ class ShortDramaImport(_PluginBase):
                     and directory.get("transfer_type") == "link" and directory.get("library_path")
                     and not directory.get("library_type_folder") and not directory.get("library_category_folder")):
                 raise ValueError("请配置唯一的本地短剧硬链接目录，关闭额外的类型和分类子目录")
+            resolver = self._active() if self._cfg.get("deepseek") is True and not self._cfg["observe"] else None
             runner = Collector(
                 self.get_data_path(),
                 settings.CONFIG_PATH / "user.db",
@@ -105,6 +106,7 @@ class ShortDramaImport(_PluginBase):
                 stop.is_set,
                 source=directory["download_path"], library=directory["library_path"],
                 downloader=self._cfg.get("downloader") or "", allow_local=self._cfg["allow_local"],
+                fallback=resolver.choose_pack if resolver else None,
             )
             report.update(runner.run())
         except BlockingIOError:
@@ -207,6 +209,7 @@ class ShortDramaImport(_PluginBase):
                       for field, label in (
                           ("douban", "启用豆瓣补识别（请先关闭独立豆瓣补识别插件）"),
                           ("observe", "仅记录豆瓣匹配，不修改识别结果、目录及 NFO"),
+                          ("deepseek", "整包识别失败时用 DeepSeek 核对候选（发送剧名、年份、季号、集数及豆瓣候选）"),
                           ("short", "核对短剧整包标记并指定下载目录"),
                           ("align_tmdb", "统一分季目录和整剧 NFO 的主剧名、年份及来源 ID"),
                           ("scan", "定期核对完成的 qBittorrent 下载并补录"),
